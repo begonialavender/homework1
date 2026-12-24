@@ -1,0 +1,391 @@
+% !TeX program = xelatex
+\documentclass[10pt,a4paper]{ctexart}
+\usepackage[top=1.55cm,bottom=1.55cm,left=1.75cm,right=1.75cm]{geometry}
+\usepackage{graphicx,booktabs,array,amsmath,amssymb,xcolor,caption,enumitem,tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\titleformat{\section}{\large\bfseries\color{black!85}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries\color{black!85}}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{7pt}{3pt}
+\titlespacing*{\subsection}{0pt}{4pt}{2pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{2.2pt}
+\setlength{\emergencystretch}{2.5em}
+\pagestyle{plain}
+\sloppy
+\setlist[itemize]{leftmargin=1.3em,itemsep=0.5pt,topsep=1.5pt,parsep=0pt}
+\setlist[enumerate]{leftmargin=1.5em,itemsep=0.5pt,topsep=1.5pt,parsep=0pt}
+\renewcommand{\arraystretch}{1.08}
+\newcommand{\best}[1]{\textbf{#1}}
+
+\begin{document}
+\begin{center}
+{\LARGE\bfseries 实验五：多模态情感分析实验报告}\\[3pt]
+{\small 学号：\underline{\hspace{3.0cm}}\quad 姓名：\underline{\hspace{2.6cm}}\quad 日期：\underline{\hspace{2.4cm}}}\\[2pt]
+{\small GitHub 地址：\href{https://github.com/begonialavender/homework1/tree/作业5}{\CJKsetecglue{}\texttt{https://github.com/begonialavender/homework1/tree/作业5}}}
+\end{center}
+\vspace{-6pt}
+
+\begin{abstract}\small
+本文针对配对推文文本与图像的正面/中性/负面三分类任务，设计并系统比较了多种多模态融合方案。
+最终模型采用\textbf{异构双文本专家门控交互融合}：CLIP ViT-B/32 视觉编码器、CLIP 文本编码器与在
+1.24 亿推文上训练的 Twitter-RoBERTa 情感模型分别提取冻结特征，经模态专家投影后由门控与乘性交互项融合；
+另外实现了端到端 LoRA 微调 + 双向跨模态注意力的 CAF-CLIP 作为探索。在固定 80/20 分层划分（3200/800）
+的验证集上，最终模型 3 个随机种子平均准确率 \best{79.42\%}、宏 F1 \best{0.675}（三模型概率平均后
+\best{79.75\% / 0.683}），显著优于仅文本（74.29\%）与仅图像（75.88\%）的消融结果。报告同时给出
+预处理、融合结构、损失函数的受控消融，门控退化与中性类瓶颈的诊断，以及典型错误样例分析。
+\end{abstract}
+\vspace{-4pt}
+
+\section{任务、数据与评测设置}
+给定一条推文文本及配图，预测情感标签 $\in\{\text{positive},\text{neutral},\text{negative}\}$。
+数据包含 4000 条有标注训练样本与 511 条测试样本（test\_without\_label.txt），图像与文本均按 guid 命名；
+数据目录中共有 4869 对文件，其中 358 对未出现在标注文件中，本文未使用。
+原始数据不做修改，也\textbf{不提交到代码仓库}。训练集类别分布为 positive 2388（59.7\%）、negative 1193（29.8\%）、
+neutral 419（10.5\%）。本文按 80/20 分层抽样固定划分训练/验证集（seed=42，3200/800，划分 guid 保存在
+\texttt{outputs/split.json}），所有模型与消融共享同一划分。数据观察：（1）每条文本均被截断到最多 141 字符
+（中位数 93），emoji 已被替换为“?”；（2）图像为推文配图，长宽比多样（宽度多为 600，高度 72--1066），
+包含海报、截图、照片等；（3）标签由图文整体情感决定，存在图文情感冲突与人工标注噪声（见第 \ref{sec:analysis} 节）。
+评测指标为 Accuracy、Macro-F1（体现中性类-少样本类表现）与 Weighted-F1。
+
+\begin{table}[h]
+\centering\small
+\caption{数据划分与类别分布}\label{tab:data}
+\begin{tabular}{lcccc}
+\toprule
+划分 & negative & neutral & positive & 合计\\
+\midrule
+训练集 & 955 & 335 & 1910 & 3200\\
+验证集 & 238 & 84 & 478 & 800\\
+测试集（无标签） & -- & -- & -- & 511\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{方法设计}
+\subsection{最终模型：异构双文本专家 + 门控交互融合（GIF-Hybrid）}
+图~\ref{fig:arch} 给出模型整体结构（代码见 \texttt{src/models.py} 的 \texttt{FeatureFusion}）。
+\textbf{设计动机}：在仅 4000 条训练样本、4\,GB 显存的条件下，从头训练或全参微调大模型容易过拟合；
+而 CLIP 在 4 亿图文对上预训练，其视觉/文本表示已经具备丰富的跨模态语义，适合作为冻结特征骨干。
+另一方面，CLIP 文本编码器面向图文检索对齐，对细粒度情感词不敏感；引入在推文情感任务上微调过的
+Twitter-RoBERTa（768 维均值池化）作为第二个文本专家，与 CLIP 文本特征互补；图像侧额外平均水平翻转特征
+（$\tilde v=\mathrm{norm}(\tfrac12(\mathrm{norm}(v)+\mathrm{norm}(v_{\text{flip}})))$）作为零成本 TTA/增强。
+具体流程：
+\begin{enumerate}
+\item \textbf{特征提取与归一化}：CLIP ViT-B/32 图像特征 $v\in\mathbb{R}^{512}$（原图与水平翻转平均）；
+CLIP 文本特征 $c_t\in\mathbb{R}^{512}$；Twitter-RoBERTa 均值池化特征 $r_t\in\mathbb{R}^{768}$；
+所有向量做 L2 归一化后拼接为文本输入 $t=[c_t;r_t]\in\mathbb{R}^{1280}$（代码 \texttt{src/features.py}、\texttt{src/roberta\_features.py}）。
+\item \textbf{模态专家}：文本专家与图像专家均为 $\mathrm{LN}\to\text{Linear}\to\text{GELU}\to\text{Dropout}(0.5)
+\to\text{Linear}\to\text{GELU}\to\text{Dropout}(0.5)$，输出 256 维嵌入 $e_t,e_v\in\mathbb{R}^{256}$。
+\item \textbf{门控交互融合}：$g=\sigma\big(W_g[e_t;e_v;e_t\odot e_v]\big)\in(0,1)^{256}$，
+$z=g\odot e_t+(1-g)\odot e_v$，融合表示为 $h=[z;\,e_t\odot e_v]\in\mathbb{R}^{512}$，再经
+分类头 $\mathrm{LN}\to\text{Linear}(512,256)\to\text{GELU}\to\text{Dropout}(0.5)\to\text{Linear}(256,3)$。
+其中 $e_t\odot e_v$ 显式建模两模态的一致性/冲突交互，$g$ 为逐维软选择门。整个可训练部分仅 0.93M 参数。
+\item \textbf{训练设置}：AdamW（lr $5\times10^{-4}$，weight decay 0.05），余弦退火（50 轮，最低 $0.01\times$ lr），
+batch 64，dropout 0.5，label smoothing 0.1；不施加辅助单模态损失（\texttt{aux-weight=0}，见 3.4 节消融）。
+随机种子 42/43/44 独立训练，按验证集 Accuracy 选最优轮次，测试时取三模型 softmax 概率平均。
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+\resizebox{0.97\linewidth}{!}{%
+\begin{tikzpicture}[font=\scriptsize,>={Stealth[length=2mm]},
+  box/.style={draw,rounded corners=2pt,align=center,inner sep=2.5pt,minimum height=7mm},
+  enc/.style={box,fill=blue!7,draw=blue!45!black},
+  exp/.style={box,fill=orange!10,draw=orange!65!black},
+  fus/.style={box,fill=green!9,draw=green!40!black,align=center},
+  arr/.style={->,draw=black!75,line width=0.55pt}]
+% image branch
+\node[box,fill=gray!12] (img) at (0,1.3) {图像 $x_v$\\224$\times$224};
+\node[enc] (cv) at (2.15,1.3) {CLIP ViT-B/32\\视觉编码器（冻结）};
+\node[box,fill=gray!6] (fv) at (4.45,1.3) {特征 $v$：512 维\\（原图+翻转平均）};
+\node[exp] (ev) at (6.8,1.3) {图像专家\\512$\to$256$\to$256};
+% text branch
+\node[box,fill=gray!12] (txt) at (0,-0.7) {推文文本 $x_t$};
+\node[enc] (ct) at (2.15,0.25) {CLIP ViT-B/32\\文本编码器（冻结）};
+\node[enc] (rb) at (2.15,-1.65) {Twitter-RoBERTa\\情感模型（冻结）};
+\node[box,fill=gray!6] (fc) at (4.45,0.25) {特征 $c_t$：512 维};
+\node[box,fill=gray!6] (fr) at (4.45,-1.65) {特征 $r_t$：768 维\\（mean-pool）};
+\node[box,fill=gray!6] (cat) at (5.85,-0.7) {拼接 1280 维};
+\node[exp] (et) at (7.75,-0.7) {文本专家\\1280$\to$256$\to$256};
+% fusion, classifier, output
+\node[fus] (fuse) at (11.2,0.3) {\textbf{门控交互融合}\\[1pt]
+$g=\sigma(W_g[e_t;e_v;e_t\odot e_v])$\\
+$z=g\odot e_t+(1-g)\odot e_v$\\
+$h=[z;\,e_t\odot e_v]$};
+\node[box,fill=purple!8,draw=purple!50!black] (cls) at (14.55,0.3) {分类头 MLP\\512$\to$256$\to$3};
+\node[box,fill=red!6,draw=red!45!black] (out) at (16.55,0.3) {negative\\neutral\\positive};
+% arrows
+\draw[arr] (img)--(cv); \draw[arr] (cv)--(fv); \draw[arr] (fv)--(ev);
+\draw[arr] (txt.east)--(ct.west); \draw[arr] (txt.east) -- (rb.west);
+\draw[arr] (ct)--(fc); \draw[arr] (rb)--(fr);
+\draw[arr] (fc.south) -- (cat.north); \draw[arr] (fr.north) -- (cat.south);
+\draw[arr] (cat.east) -- (et.west);
+\draw[arr] (ev.east) -- (9.0,1.3) |- (fuse.north);
+\draw[arr] (et.east) -- (fuse.west);
+\draw[arr] (fuse.east) -- (cls.west);
+\draw[arr] (cls.east) -- (out.west);
+\end{tikzpicture}}
+\caption{最终模型 GIF-Hybrid 结构（全部特征先做 L2 归一化）。蓝：冻结编码器；橙：模态专家（投影 + 非线性）；绿：门控交互融合。}
+\label{fig:arch}
+\end{figure}
+
+\subsection{端到端探索模型：CAF-CLIP（LoRA + 双向跨模态注意力）}
+为验证“是否值得端到端微调编码器”，我们实现了 CAF-CLIP（\texttt{src/models.py} 的 \texttt{CAFCLIP}）：
+（1）冻结 CLIP 全部权重，在文本/视觉编码器每层的 \texttt{q/k/v/out\_proj} 与 \texttt{fc1/fc2} 上注入
+LoRA（rank 8，$\alpha=16$，dropout 0.05），并全量训练两个投影头，可训练参数 6.03M / 总计 156.65M；
+（2）将文本词元与 50 个图像词元投影到 CLIP 联合 512 维空间后做双向跨模态注意力：
+文本词元以图像词元为 K/V 更新（文本看图像），图像 CLS 以文本词元为 K/V 并按 padding mask 更新（图像看文本），
+残差 + LayerNorm，8 头；（3）文本侧用可学习注意力池化，两侧特征 LayerNorm + L2 归一化；
+（4）门控 + 乘性交互融合、辅助单模态分类头（权重 0.3）与模态 dropout（0.1），使模型在缺失任一模态时仍可用；
+（5）微调阶段图像增强为 RandomResizedCrop(224, scale 0.7--1.0) + 水平翻转 + ColorJitter，AMP fp16，
+batch 16，编码器 lr $1\times10^{-4}$、其它参数 lr $1\times10^{-3}$，weight decay 0.01，带 6\% 预热余弦退火。
+
+\subsection{文本清洗（预处理探索）}
+针对推文噪声，\texttt{src/data.py:clean\_text} 实现了：HTML 反转义与 Unicode NFKC 归一化；去除
+URL、转发前缀“RT”、@提及；将 \#hashtag 转为普通词（保留情感词）；把 3 个以上连续重复字符收缩为 2 个
+（如 \texttt{soooo}$\to$\texttt{soo}）。由于两个骨干分词器均对大小写不敏感且 RoBERTa 已在推文上训练，
+最终模型使用原始文本，清洗的作用见 3.4 节消融。
+
+\section{实验结果}
+\subsection{冻结特征上的单模态基线与融合结构对比}
+表~\ref{tab:frozen} 为相同冻结特征、相同训练配方（3 种子均值$\pm$标准差）下的结果，这是“公平对比”的基础：
+所有模型共享同一数据划分、特征、优化器/正则化设置与选模规则。
+
+\begin{table}[h]
+\centering\small
+\caption{冻结 CLIP 特征上的受控实验（验证集 800 条，3 种子均值 $\pm$ 标准差，\%）}\label{tab:frozen}
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccc}
+\toprule
+输入 / 融合方式 & 说明 & Acc & Macro-F1 & Weighted-F1\\
+\midrule
+仅文本 (CLIP, raw) & 512 维 & $72.42\pm0.16$ & $57.40\pm0.35$ & 70.36\\
+仅文本 (CLIP, clean) & 文本清洗后 & $72.42\pm0.60$ & $58.43\pm1.10$ & 70.61\\
+仅文本 (Twitter-RoBERTa) & 768 维均值池化 & $73.08\pm0.31$ & $57.68\pm0.39$ & 71.01\\
+仅文本 (CLIP+RoBERTa) & 1280 维拼接 & $74.29\pm0.62$ & $60.17\pm0.99$ & 72.40\\
+仅图像 (CLIP, raw) & 512 维 & $74.79\pm0.41$ & $59.75\pm0.30$ & 72.84\\
+仅图像 (CLIP, +flip) & 翻转特征平均 & $75.88\pm0.37$ & $60.31\pm0.34$ & 73.80\\
+\midrule
+拼接融合 (CLIP text + image) & raw / +flip & 77.50 / $78.04\pm0.31$ & 63.25 / $65.42\pm0.10$ & 75.93 / 76.92\\
+Late 融合 (CLIP text + image) & 可学习 logit 加权 & 78.33 / $78.96\pm0.12$ & 63.24 / $64.25\pm0.60$ & 76.46 / 77.16\\
+FiLM 融合 (CLIP text + image) & 跨模态调制 & 78.00 / $78.46\pm0.21$ & 63.36 / $63.75\pm0.34$ & 76.34 / 76.86\\
+门控融合 (CLIP text + image, 辅助损失 0.3) & 本文门控 + 交互 & 77.21 / $77.92\pm0.36$ & 62.89 / $64.71\pm1.22$ & 75.56 / 76.82\\
+\midrule
+\multicolumn{2}{l}{\textbf{异构文本专家（CLIP text + RoBERTa）}+ 图像特征，+flip：}& & & \\
+拼接融合 & & $79.12\pm0.27$ & $65.55\pm0.98$ & 77.84\\
+Late 融合 & & $79.33\pm0.21$ & $63.68\pm0.95$ & 77.11\\
+FiLM 融合 & & $79.12\pm0.35$ & $65.00\pm1.28$ & 77.56\\
+门控融合（辅助损失 0.3） & & $79.04\pm0.39$ & $65.93\pm0.59$ & 77.97\\
+\textbf{门控融合（无辅助损失，最终模型）} & & $\mathbf{79.42\pm0.16}$ & $\mathbf{67.54\pm1.44}$ & \textbf{78.57}\\
+三模型概率平均（42/43/44） & 单次划分验证集 & \textbf{79.75} & \textbf{68.28} & \textbf{78.88}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+主要观察：（1）单模态中图像（75.88\%）强于文本（72.42\%--74.29\%），说明该数据集的配图携带更强情感线索；
+（2）所有融合方式都显著优于任一单模态（提升约 4--6 个百分点），验证了多模态互补性；
+（3）在冻结特征上，异构双文本专家使纯文本准确率从 72.42\% 提升到 74.29\%（+1.87），并使融合从 77.92\% 提升到 79.04\%（+1.12），
+证明 Twitter-RoBERTa 的推文情感先验与 CLIP 文本表示互补；（4）不同融合结构间差距约 1\%，Late 融合在 CLIP-only 上准确率最高，
+而本文门控融合配合异构专家在 Macro-F1 上最优；去掉辅助损失后最终模型达到最优 Acc 与 Macro-F1。
+
+\subsection{端到端 CAF-CLIP 微调结果}
+\begin{table}[h]
+\centering\small
+\caption{CAF-CLIP 端到端微调（seed 42；TTA 指验证时对水平翻转图像取平均）}\label{tab:cafclip}
+\begin{tabular}{lccccc}
+\toprule
+配置 & 训练轮数 & TTA & Acc & Macro-F1 & Weighted-F1\\
+\midrule
+CAF-CLIP（LoRA，门控融合，原始图像） & 6 & \checkmark & 78.50 & 66.83 & 77.68\\
+\quad 同上，不使用 TTA（按 Acc 最优轮） & 6 & -- & 78.38 & 66.68 & --\\
+CAF-CLIP（LoRA，Late 融合，+图像增强） & 8 & \checkmark & 77.88 & 64.71 & --\\
+\quad 同上，不使用 TTA & 8 & -- & 78.12 & 65.70 & --\\
+\quad 仅输入文本（融合处屏蔽图像） & 6 & \checkmark & 78.00 & 66.57 & 77.34\\
+\quad 仅输入图像（融合处屏蔽文本） & 6 & \checkmark & 79.37 & 68.33 & 78.62\\
+\bottomrule
+\end{tabular}
+\end{table}
+结果（表~\ref{tab:cafclip}，曲线见图~\ref{fig:diag}b）表明：在 3200 条训练样本上，LoRA 端到端微调
+验证准确率停留在 78.5\% 左右，未能超过冻结特征的异构融合（79.42\%）；且 CAF-CLIP 的“仅图像”分支
+（79.37\%）高于融合结果（78.50\%），门控均值 0.496、标准差仅 0.003（严重退化），说明融合层没有学到样本级
+的模态切换，只是把两个分支近似平均。CNN 视觉分支微调收益最大（图像单模态从 75.88\% 提高到 79.37\%），
+文本分支收益有限。推测原因是训练样本少、标签噪声大以及 LoRA 低秩容量有限；因此最终提交模型选择冻结异构融合方案。
+
+\subsection{最终模型在验证集上的结果}
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.99\linewidth]{../outputs/figures/fig_comparison.pdf}
+\caption{冻结特征实验对比（3 种子均值与标准差）。虚线左：单模态；中间：仅 CLIP 特征的融合；右侧：异构文本专家的融合及最终模型。}
+\label{fig:comp}
+\end{figure}
+
+最终模型（表~\ref{tab:frozen} 倒数第二行，三模型平均后 \textbf{Acc 79.75\%、Macro-F1 68.28\%、Weighted-F1 78.88\%}）
+各类别指标为：negative $P=0.714,R=0.819,F_1=0.763$；neutral $P=0.600,R=0.321,F_1=0.419$；
+positive $P=0.863,R=0.870,F_1=0.867$。混淆矩阵（图~\ref{fig:diag}a）显示错误主要来自
+positive$\leftrightarrow$negative 互混（50 条正$\to$负、37 条负$\to$正），而中性类召回率仅 32.1\%
+（84 条中 28 条判负、29 条判正），是 Macro-F1 的主要瓶颈。三颗种子单模型 Acc 为 79.63/79.37/79.25，
+集成后提升到 79.75，且 Macro-F1 由 67.38/65.86/69.38 平均的 67.54 提升到 68.28，说明集成有稳定的小幅增益。
+在验证集上，文本分支与图像分支同时正确的 94 条中融合准确率 86.2\%；仅在单分支正确的冲突样本
+（文本对图像错 107 条、图像对文本错 118 条）上融合准确率分别为 68.2\% 与 72.9\%，体现了一定的冲突仲裁能力，
+但门控权重接近常数（图~\ref{fig:diag}c，均值 0.495、标准差 0.006），主要依靠交互项与专家互补而非显式动态选择。
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.99\linewidth]{../outputs/figures/fig_diagnostics.pdf}
+\caption{(a) 最终模型集成在验证集上的混淆矩阵；(b) CAF-CLIP 端到端 LoRA 微调曲线与最终冻结模型准确率（虚线）；
+(c) 门控值 $\bar g$ 的样本分布（近乎常数，说明门控退化）。}
+\label{fig:diag}
+\end{figure}
+
+\subsection{消融实验}
+\begin{table}[h]
+\centering\small
+\caption{消融实验（均为验证集 3 种子均值，\%；除注明外以 CLIP 特征 + 门控融合 + flip 为基线）}\label{tab:ablation}
+\begin{tabular}{llcc}
+\toprule
+消融类别 & 设置 & Acc & Macro-F1\\
+\midrule
+损失 / 正则 & 基线：CE + label smoothing 0.1 & 77.92 & 64.71\\
+ & 不加 label smoothing（纯 CE） & 77.67 & 64.29\\
+ & 加权交叉熵 + LS（权重 $\propto 1/n_c$） & 76.71 & \textbf{65.54}\\
+ & Focal Loss（$\gamma=2$）+ LS & \textbf{78.37} & 65.27\\
+模态 dropout & 训练时以 0.2 概率随机丢弃一个模态 & 78.12 & 63.49\\
+辅助损失 & 基线（辅助单模态损失权重 0.3，CLIP-only） & 77.92 & 64.71\\
+ & 去掉辅助损失（CLIP-only） & 77.75 & 63.55\\
+ & 去掉辅助损失（异构专家 \textbf{最终模型}） & \textbf{79.42} & \textbf{67.54}\\
+文本预处理 & 原始文本（CLIP 文本单模态） & 72.42 & 57.40\\
+ & 清洗文本（CLIP 文本单模态 / 门控融合） & 72.42 / 78.29 & 58.43 / 65.03\\
+图像翻转特征 & 仅图像 raw $\to$ +flip & 74.79 $\to$ 75.88 & 59.75 $\to$ 60.31\\
+ & 门控融合 raw $\to$ +flip & 77.21 $\to$ 77.92 & 62.89 $\to$ 64.71\\
+文本编码器 & 仅文本：CLIP $\to$ CLIP+RoBERTa & 72.42 $\to$ 74.29 & 57.40 $\to$ 60.17\\
+ & 融合：CLIP-only $\to$ 异构双文本专家 & 77.92 $\to$ 79.04 & 64.71 $\to$ 65.93\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+表~\ref{tab:ablation} 给出每次只改变一个因素的消融。要点：（1）\textbf{类别不平衡}：加权 CE 把 Macro-F1
+提高约 0.8 但准确率下降 1.2，Focal Loss 取得损失函数中最高的 78.37\%，最终保留 CE+LS 以兼顾两类指标；
+（2）\textbf{辅助单模态损失在异构专家上确实有害}（+0.38 Acc / +1.6 Macro-F1 去掉后），推测其迫使专家各自
+过度拟合单模态噪声标签、削弱互补；在 CLIP-only 上也有类似方向但较弱；（3）\textbf{模态 dropout} 在本任务上
+略降 Macro-F1，未用于最终模型；（4）\textbf{文本清洗}对 CLIP 文本的 Macro-F1 有 +1.0 的小幅提升，但 RoBERTa
+已使用推文语料训练，最终模型未清洗；（5）\textbf{水平翻转平均}稳定提升图像与融合 0.7--1.1 个点，成本极低；
+（6）\textbf{异构文本专家}是收益最大的单项改进之一（融合 +1.12 Acc）。
+\textbf{按要求给出的“只输入文本 / 只输入图像”消融}：与最终模型使用完全相同特征与训练配方的单模态基线分别为
+仅文本（CLIP+RoBERTa）\textbf{74.29\% / 0.602}、仅图像（CLIP+flip）\textbf{75.88\% / 0.603}；
+多模态融合模型为 \textbf{79.42\% / 0.675}（集成 79.75\% / 0.683），融合相对单模态提升 3.5--5.1 个准确率点、
+6.5--7.3 个 Macro-F1 点，证明两模态确实互补。端到端 CAF-CLIP 的对应消融见表~\ref{tab:cafclip}。
+
+\section{分析、创新探索与错误样例}\label{sec:analysis}
+\textbf{为什么设计这样的模型 / 亮点。}（1）\textbf{低成本强表示}：4\,GB 显存下无法全参微调大模型，
+冻结 CLIP + 轻量专家的方案只需约 2 分钟提取全部特征、单次训练不到 1 分钟，便于 3 种子与大量受控消融，
+结果可复现；（2）\textbf{异构双文本专家}：CLIP 文本与 Twitter-RoBERTa 文本单模态均约 72--73\% 但错误互补，
+拼接后 74.29\%，与图像融合后达 79\% 以上，是本文最有效的结构创新；（3）\textbf{门控交互融合}显式加入
+$e_t\odot e_v$ 交互项并配强正则（dropout 0.5、wd 0.05、LS 0.1），在异构专家上取得最佳 Macro-F1；
+（4）\textbf{严谨的受控对比}：所有结构共享特征、划分、损失与选模规则，并报告 3 种子均值$\pm$标准差，
+同时正面报告了门控退化、辅助损失有害等“不成功”的发现；（5）\textbf{端到端对照}：用 LoRA+跨模态注意力
+做了 156M 模型级的探索，证实小样本噪声数据上其不如冻结异构融合，为结论提供证据。
+
+\textbf{门控退化与 cGate 尝试。}训练后门控输出几乎恒为 0.495$\pm$0.006（图~\ref{fig:diag}c），
+分析认为两模态嵌入都可靠且量纲相近，任务损失没有动力让门控按样本切换；我们进一步实现了置信度感知门控
+cGate（输入为两分支概率 $p_t,p_v$、乘积与绝对差共 12 维，输出标量权重，在概率空间融合），
+验证集 Acc 79.54$\pm$0.60、Macro-F1 64.26$\pm$0.35：准确率与最终模型相当，但 Macro-F1 更低，
+说明在该数据上“选择更自信分支”反而不利于少数类。该负结果同样说明：没有实验支撑的“动态门控”结论并不可信。
+
+\textbf{中性类瓶颈与错误样例。}图~\ref{fig:bad} 展示验证集中置信度最高的 12 个错误样例（完整 162 条错误在
+\texttt{outputs/results/\allowbreak bad\_cases.csv}）。典型模式：（1）\textbf{标签噪声/标注主观性}：\#4042 配图为
+“11 岁儿童遇害”的新闻截图，推文“This dude is something else ??”却被标为 positive，模型判 negative（0.97）；
+\#687 为 The Smiths 专辑《Meat Is Murder》封面及中性介绍，标签 negative 而模型判 positive（0.99）；
+（2）\textbf{图文情感冲突或依赖常识}：\#1288 海底鲨鱼与“a second away from disaster \#amazing \#crazy”，
+标签 negative，模型受 \#amazing 与明亮蓝色图像影响判 positive（0.99）；（3）\textbf{中性被强词拉动}：
+\#3808 垃圾广告“cam inU this babe's room just turned on”标签 neutral，模型因 babe/cam 等词判 positive（0.97）；
+\#985 成吉思汗语录配 \#yas \#passionate 等标签，gold neutral 却被判 positive（0.99）。此外数据文本被截断到
+141 字符、emoji 变成“?”，进一步丢失了情感线索。改进方向：标签清洗/置信度学习（如噪声鲁棒损失、样本重加权）、
+对中性类做阈值/代价敏感校准、引入图像 OCR 与目标检测语义特征、利用 358 个未标注样本做自监督/伪标签。
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.86\linewidth]{../outputs/figures/fig_badcases.jpg}
+\caption{验证集高置信度错误样例（T 为真实标签，P 为模型预测，括号内为预测置信度）。}
+\label{fig:bad}
+\end{figure}
+
+\textbf{测试集预测。}使用最终模型 3 种子集成（概率平均）预测 511 条测试样本，输出文件为
+\texttt{outputs/test\_predictions.txt}\allowbreak（保留原顺序，将 \texttt{null} 替换为标签）。预测分布为
+positive 306（59.9\%）、negative 169（33.1\%）、neutral 36（7.0\%），与训练先验（59.7/29.8/10.5）基本一致，
+中性略少，符合验证集中性召回偏低的观察。
+
+\section{遇到的问题（Bug）与解决}\label{sec:bugs}
+\begin{enumerate}
+\item \textbf{Windows 多进程 DataLoader 报 \texttt{Can't pickle local object 'make\_collate.<locals>.collate'} / \texttt{EOFError}}：
+spawn 方式无法 pickle 闭包。解决：将 collate 改为模块级可调用类 \texttt{Collate}（\texttt{src/finetune.py}），
+\texttt{num\_workers=2} 正常工作。
+\item \textbf{transformers 5.x 的 CLIP 输出类型变化}：\texttt{get\_text\_features}/\texttt{get\_image\_features}
+不再返回 Tensor 而是 \texttt{BaseModelOutputWithPooling}，直接取 \texttt{.shape} 报错。解决：统一读取
+\texttt{pooler\_output}（512 维投影特征）；需要词元级表示时改用 \texttt{text\_model}/\texttt{vision\_model}
+的 \texttt{last\_hidden\_state} 再经 \texttt{text\_projection}/\texttt{visual\_projection}。
+\item \textbf{transformers 5.x 自动 hub kernelization 在 Windows 崩溃}：训练时抛出
+\texttt{OSError: [Errno 22] Invalid argument: ...python.exe}（\texttt{kernels} 库调用 \texttt{platform.lib\_ver()}）。
+原因：新版本自动从 Hub 拉取加速 kernel。解决：脚本入口设置 \texttt{USE\_HUB\_KERNELS=NO}，并预下载权重后
+\texttt{HF\_HUB\_OFFLINE=1} 离线运行。
+\item \textbf{HuggingFace 直连超时与镜像限流}：直连 \texttt{huggingface.co} 报 \texttt{ConnectTimeout (WinError 10060)}；
+使用 \texttt{HF\_ENDPOINT=https://hf-mirror.com} 时遇到 429 限流，等待后重试；\texttt{snapshot\_download} 的
+\texttt{allow\_patterns} 漏掉 \texttt{pytorch\_model.bin} 导致加载报“does not appear to have a file named
+pytorch\_model.bin”，补充模式重新下载权重后解决。
+\item \textbf{CAF-CLIP 维度错误}：\texttt{RuntimeError: Tensors must have same number of dimensions: got 2 and 3}。
+原因：\texttt{visual\_projection} 对视觉词元序列投影得到 $[B,50,512]$，交叉注意力输出 $[B,1,512]$ 未压缩。
+解决：$v_{\text{vec}}=v_{\text{vec}}[:,0]$。
+\item \textbf{冻结特征头过拟合与选模指标冲突}：初版 MLP 第 1--3 轮即达峰、之后持续下降（78.1\%$\to$73.8\%），
+且按 Macro-F1 选模会选出高 Macro-F1、低 Acc 的早期轮次。解决：dropout 0.5、wd 0.05、lr $5\times10^{-4}$、
+label smoothing 0.1、余弦退火，并按验证 Acc 选模；同时用更强正则的 3 种子结果做所有对比。
+\item \textbf{门控饱和/退化}：全连接门控在 L2 归一化特征上输出标准差仅 0.003--0.006。解决/处理：实现 cGate
+（概率空间置信度门控）作为替代并实验对比（3.3 节），最终如实报告门控退化为近静态加权，主要依赖交互项与专家互补。
+\item \textbf{显存与时间约束}：RTX 3050 4\,GB 无法承受全参微调。解决：特征缓存 + 冻结骨干 + LoRA/AMP + batch 16；
+一次 6 轮 LoRA 微调约 11 分钟，冻结融合单次约 20--60 秒。
+\end{enumerate}
+
+\section{代码结构与复现流程}
+\small
+\textbf{仓库结构}：\texttt{src/data.py}（读数据、文本清洗、固定分层划分）；\texttt{src/features.py}
+（CLIP 特征缓存）；\texttt{src/roberta\_features.py}（Twitter-RoBERTa 特征）；\texttt{src/models.py}
+（MLPExpert、FeatureFusion 五种融合、LoRA、CAFCLIP）；\texttt{src/losses.py}（CE/WCE/Focal/LS 与指标）；
+\texttt{src/train\_head.py}（冻结特征训练/多种子/存 ckpt）；\texttt{src/finetune.py}（端到端微调）；
+\texttt{src/predict.py}、\texttt{src/predict\_frozen.py}（验证/测试预测与集成）；\texttt{src/analyze.py}
+（汇总、作图、bad case）；\texttt{scripts/run\_frozen\_experiments.py}（全部冻结特征实验）；
+\texttt{requirements.txt}（精确依赖版本）；\texttt{outputs/results/}（全部实验结果 JSON）；\texttt{report/}（本报告）。
+
+\textbf{复现流程}（完整命令见 README；CPU/GPU 自动选择，首次运行需联网下载两个预训练模型，可用镜像 \texttt{HF\_ENDPOINT=https://hf-mirror.com}）：
+{\small
+\begin{verbatim}
+# 0) 环境与数据：pip install -r requirements.txt；将实验数据解压到项目根目录
+# 1) 提取冻结特征（约 2 分钟 / 3 分钟）
+python src/features.py --out outputs/features/clip_b32_raw.npz --flip
+python src/roberta_features.py
+# 2) 训练最终模型（3 种子）并保存检查点
+python -m src.train_head --features outputs/features/clip_b32_raw.npz \
+  --extra-text outputs/features/roberta_twitter.npz --flip --modality both --fusion gated \
+  --aux-weight 0 --lr 5e-4 --wd 0.05 --dropout 0.5 --epochs 50 --label-smoothing 0.1 \
+  --select acc --seeds 42 43 44 --save-dir outputs/ckpt/frozen --save-prefix hybrid_gated_noaux \
+  --out outputs/results/final_hybrid.json
+# 3) 验证集评估 / 测试集预测（三模型概率平均）
+python -m src.predict_frozen --mode val  --ckpts outputs/ckpt/frozen/hybrid_gated_noaux_seed*.pt \
+  --out-npz outputs/results/val_probs_final.npz
+python -m src.predict_frozen --mode test --ckpts outputs/ckpt/frozen/hybrid_gated_noaux_seed*.pt \
+  --out-pred outputs/test_predictions.txt --out-npz outputs/results/test_probs_final.npz
+# 4) 全部对比与消融（约 10 分钟）、汇总作图与错误分析
+python scripts/run_frozen_experiments.py
+python src/analyze.py
+\end{verbatim}}
+
+\textbf{参考的仓库与论文}：（1）CLIP：Radford et al., \emph{Learning Transferable Visual Models From Natural Language Supervision}, ICML 2021；权重与实现 \texttt{openai/clip-vit-base-patch32}（HuggingFace \texttt{transformers}）；
+（2）Twitter-RoBERTa 情感模型：Barbieri et al., \emph{TweetEval: Unified Benchmark and Comparative Evaluation for Tweet Classification}, Findings of EMNLP 2020；权重 \texttt{cardiffnlp/twitter-roberta-base-sentiment-latest}；
+（3）RoBERTa：Liu et al., \emph{RoBERTa: A Robustly Optimized BERT Pretraining Approach}, 2019；
+（4）LoRA：Hu et al., \emph{LoRA: Low-Rank Adaptation of Large Language Models}, ICLR 2022；
+（5）Transformer：Vaswani et al., \emph{Attention Is All You Need}, NeurIPS 2017；
+（6）多模态融合范式（Early/Late Fusion、跨模态注意力）与课程提示词 CLIP/BLIP 相关思路；
+（7）README 格式参考课程建议的 \url{https://github.com/RecklessRonan/GloGNN/blob/master/readme.md}；
+（8）HuggingFace Transformers 文档与 \texttt{scikit-learn} 指标实现。
+
+\end{document}

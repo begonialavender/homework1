@@ -1,0 +1,179 @@
+{
+ "config": {
+  "root": ".",
+  "features": "outputs/features/clip_b32_raw.npz",
+  "split": "outputs/split.json",
+  "modality": "both",
+  "fusion": "concat",
+  "flip": true,
+  "extra_text": "outputs/features/roberta_twitter.npz",
+  "hidden": 256,
+  "embed_dim": 256,
+  "dropout": 0.5,
+  "lr": 0.0005,
+  "wd": 0.05,
+  "epochs": 50,
+  "batch_size": 64,
+  "loss": "ce",
+  "label_smoothing": 0.1,
+  "mod_dropout": 0.0,
+  "aux_weight": 0.3,
+  "select": "acc",
+  "seeds": [
+   42,
+   43,
+   44
+  ],
+  "out": "outputs/results/frozen_hybrid_concat_flip.json",
+  "save_model": null,
+  "device": "auto"
+ },
+ "seeds": [
+  42,
+  43,
+  44
+ ],
+ "runs": [
+  {
+   "score": 0.79375,
+   "epoch": 2,
+   "metrics": {
+    "acc": 0.79375,
+    "macro_f1": 0.6463043407288932,
+    "weighted_f1": 0.7782836376751977,
+    "per_class": {
+     "negative": {
+      "precision": 0.7276119402985075,
+      "recall": 0.819327731092437,
+      "f1-score": 0.7707509881422925
+     },
+     "neutral": {
+      "precision": 0.5142857142857142,
+      "recall": 0.21428571428571427,
+      "f1-score": 0.3025210084033613
+     },
+     "positive": {
+      "precision": 0.8490945674044266,
+      "recall": 0.8828451882845189,
+      "f1-score": 0.8656410256410256
+     }
+    },
+    "confusion_matrix": [
+     [
+      195,
+      7,
+      36
+     ],
+     [
+      27,
+      18,
+      39
+     ],
+     [
+      46,
+      10,
+      422
+     ]
+    ]
+   },
+   "seed": 42
+  },
+  {
+   "score": 0.7875,
+   "epoch": 5,
+   "metrics": {
+    "acc": 0.7875,
+    "macro_f1": 0.6511094637215593,
+    "weighted_f1": 0.7748101649249507,
+    "per_class": {
+     "negative": {
+      "precision": 0.6944444444444444,
+      "recall": 0.8403361344537815,
+      "f1-score": 0.7604562737642585
+     },
+     "neutral": {
+      "precision": 0.5555555555555556,
+      "recall": 0.23809523809523808,
+      "f1-score": 0.3333333333333333
+     },
+     "positive": {
+      "precision": 0.8613445378151261,
+      "recall": 0.8577405857740585,
+      "f1-score": 0.859538784067086
+     }
+    },
+    "confusion_matrix": [
+     [
+      200,
+      4,
+      34
+     ],
+     [
+      32,
+      20,
+      32
+     ],
+     [
+      56,
+      12,
+      410
+     ]
+    ]
+   },
+   "seed": 43
+  },
+  {
+   "score": 0.7925,
+   "epoch": 4,
+   "metrics": {
+    "acc": 0.7925,
+    "macro_f1": 0.6691083005042652,
+    "weighted_f1": 0.7821515787062217,
+    "per_class": {
+     "negative": {
+      "precision": 0.7808219178082192,
+      "recall": 0.7184873949579832,
+      "f1-score": 0.7483588621444202
+     },
+     "neutral": {
+      "precision": 0.5,
+      "recall": 0.32142857142857145,
+      "f1-score": 0.391304347826087
+     },
+     "positive": {
+      "precision": 0.8273244781783681,
+      "recall": 0.9121338912133892,
+      "f1-score": 0.8676616915422886
+     }
+    },
+    "confusion_matrix": [
+     [
+      171,
+      12,
+      55
+     ],
+     [
+      21,
+      27,
+      36
+     ],
+     [
+      27,
+      15,
+      436
+     ]
+    ]
+   },
+   "seed": 44
+  }
+ ],
+ "summary": {
+  "acc_mean": 0.7912499999999999,
+  "acc_std": 0.002700308624336602,
+  "macro_f1_mean": 0.6555073683182392,
+  "macro_f1_std": 0.009815338981761132,
+  "weighted_f1_mean": 0.7784151271021233,
+  "weighted_f1_std": 0.002998561452764053
+ },
+ "elapsed_sec": 27.634432315826416
+}

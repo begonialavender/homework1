@@ -1,0 +1,21 @@
+# raw data (not uploaded / not committed)
+data/
+train.txt
+test_without_label.txt
+*.zip
+
+# caches and large artifacts
+outputs/features/
+outputs/ckpt/
+__pycache__/
+*.pyc
+*.log
+.pytest_cache/
+
+# LaTeX build artifacts
+report/*.aux
+report/*.out
+report/*.toc
+report/*.log
+report/page-*.png
+report/report.txt
