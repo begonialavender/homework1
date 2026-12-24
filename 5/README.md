@@ -258,5 +258,5 @@ cd report && xelatex report.tex && xelatex report.tex   # 需要 TeX Live / MiKT
 | 报告（PDF，≤8 页，实为 7 页） | `report/report.pdf`（源：`report/report.tex`） |
 | 测试集结果文件 | `outputs/test_predictions.txt`（把 `test_without_label.txt` 中 `null` 替换为 positive/neutral/negative） |
 
-> 提交前请按课程要求将文件命名为 `学号-姓名-实验五`，并在报告第一页补填学号、姓名（GitHub 地址已填写）。
+> 提交文件已按课程要求命名为 `10245501486-田朴序-实验五`，报告第一页已填写学号、姓名、日期与 GitHub 地址。
 > **请勿把原始数据（`data/`、`train.txt`、`test_without_label.txt`）打包提交。**
